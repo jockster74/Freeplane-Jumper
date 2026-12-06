@@ -5,6 +5,9 @@ import groovy.json.JsonGenerator
 import groovy.json.JsonSlurper
 import java.awt.Rectangle
 import org.freeplane.api.Node
+import org.freeplane.features.filter.FilterController
+import org.freeplane.features.map.NodeModel
+import org.freeplane.plugin.script.proxy.AbstractProxy
 import org.freeplane.plugin.script.proxy.Proxy
 import org.freeplane.plugin.script.proxy.ScriptUtils
 import lilive.jumper.data.SMap
@@ -31,11 +34,11 @@ class Jumper implements SearchResultsCollector {
     private Proxy.Controller c
     private Node initialNode // Selected node in the map when Jumper starts
     
-    // Each node has a corresponding SNode:
-    private SMap sMap             // Mimic the Freeplane map, made of SNode
-    private SNode initialSNode    // SNode for initialNode
-    private SNodes candidates     // The SNodes where to search
-    private SNodes results        // The SNodes that match
+    // Backed by persistent flat columnar MapIndex:
+    private SMap sMap                  // Persistent flat index of the Freeplane map
+    private int initialNodeIdx = -1    // Index of initialNode inside sMap
+    private int[] candidateIndices = new int[0] // Indices of nodes where to search
+    private SNodes results             // The SNodes that match (<=200)
 
     SearchEngine searchEngine
     
@@ -92,6 +95,7 @@ class Jumper implements SearchResultsCollector {
 
     // Jump to the user selected node (if any) and close the GUI
     public void end(){
+        gui?.stopDebounceTimer()
         searchEngine.turnOff()
         saveSettings()
         gui.dispose()
@@ -123,7 +127,7 @@ class Jumper implements SearchResultsCollector {
     // Try to select the initial selected node in the GUI nodes list.
     public void selectDefaultResult(){
         if( ! results ) return
-        int selectIdx = results.findIndexOf{ it == initialSNode }
+        int selectIdx = results.findIndexOf{ it.nodeIdx == initialNodeIdx }
         if( selectIdx < 0 ) selectIdx = 0
         gui.setSelectedResult( selectIdx, true )
     }
@@ -159,9 +163,9 @@ class Jumper implements SearchResultsCollector {
         return sMap
     }
     
-    // Return the nodes to search
-    public SNodes getCandidates(){
-        return candidates
+    // Return the indices of nodes to search
+    public int[] getCandidateIndices(){
+        return candidateIndices
     }
     
     public String getSearchPattern(){
@@ -325,16 +329,15 @@ class Jumper implements SearchResultsCollector {
     public void onSearchStarted( boolean unfiltered ){
         results.clear()
         gui.clearResults()
-        if( ! unfiltered ) gui.displaySearchInProgressMessage()
     }
 
     public void addResults( List<SNode> newResults, boolean unfiltered, boolean done ){
         results.addAll( newResults )
-        gui.addResults( newResults, candidates.size(), unfiltered, ! done )
+        gui.addResults( newResults, candidateIndices.length, unfiltered, ! done )
     }
 
     public void onSearchCompleted( boolean unfiltered, boolean maxReached ){
-        gui.onSearchCompleted( candidates.size(), unfiltered, maxReached )
+        gui.onSearchCompleted( candidateIndices.length, unfiltered, maxReached )
         selectDefaultResult()
     }
     
@@ -372,10 +375,9 @@ class Jumper implements SearchResultsCollector {
         initialNode = ScriptUtils.node()
         c = ScriptUtils.c()
 
-        sMap = new SMap( initialNode.map.root )
-        initialSNode = sMap.find{ it.node == initialNode }
+        sMap = new SMap( initialNode )
+        initialNodeIdx = sMap.indexOf( initialNode )
 
-        candidates = new SNodes()
         results = new SNodes()
         searchEngine = new SearchEngine()
 
@@ -491,87 +493,35 @@ class Jumper implements SearchResultsCollector {
 
     // Update the candidates, according to the selected options.
     private void updateCandidates(){
-
-        if( ! initialSNode ) return
         if( sMap == null ) return
 
-        switch( candidatesType ){
-            case ALL_NODES:
-                candidates = sMap.nodes
-                break
-            case SIBLINGS:
-                candidates = sMap.getSiblingsNodes( initialSNode )
-                break
-            case DESCENDANTS:
-                candidates = sMap.getDescendantsNodes( initialSNode )
-                break
-            case SIBLINGS_AND_DESCENDANTS:
-                candidates = sMap.getSiblingsAndDescendantsNodes( initialSNode )
-                break
-        }
-        if( discardClones      ) removeClones( candidates )
-        if( discardHiddenNodes ) removeHiddenNodes( candidates )
-    }
+        Node viewRoot = null
+        NodeModel viewRootModel = null
+        org.freeplane.features.filter.Filter fpFilter = null
 
-    /**
-     * Return a clone of the candidates list, possibly shortened to 
-     * fit the maximal number of search result. If the initialSNode is
-     * a candidate, it will be the first element of the returned list.
-     */
-    private SNodes getTruncatedCandidates(){
-        SNodes sNodes = new SNodes()
-        if( candidates.size() <= SearchEngine.numResultsMax ){
-            sNodes = candidates.clone()
-        } else {
-            sNodes = candidates[ 0..( SearchEngine.numResultsMax ) ]
-            if(
-                initialSNode in candidates
-                && !( initialSNode in sNodes )
-            ){
-                sNodes = sNodes[0..-2].plus( 0, initialSNode )
+        if( discardHiddenNodes ){
+            try{
+                viewRoot = c?.viewRoot
+                if( viewRoot instanceof AbstractProxy && ((AbstractProxy) viewRoot).getDelegate() instanceof NodeModel ){
+                    viewRootModel = (NodeModel) ((AbstractProxy) viewRoot).getDelegate()
+                }
+            } catch( Throwable ignored ){}
+            if( sMap.index.mapModel != null ){
+                try{
+                    fpFilter = FilterController.getFilter( sMap.index.mapModel )
+                } catch( Throwable ignored ){}
             }
         }
-        return sNodes
-    }
 
-
-    /**
-     * Keep only one clone for each node.
-     * If a node has some clones, keep the one at the minimal level
-     * with the minimal ID
-     */
-    private void removeClones( SNodes sNodes ){
-
-        // Compare 2 nodes by level than by ID
-        Comparator firstClone = {
-            Node a, Node b ->
-            int d1 = a.getNodeLevel( true )
-            int d2 = b.getNodeLevel( true )
-            if( d1 < d2 ) return -1
-            if( d1 > d2 ) return 1
-            if( a.id < b.id ) return -1
-            if( a.id > b.id ) return 1
-            return 0
-        }
-        
-        sNodes.removeAll{
-            SNode sNode ->
-            ArrayList<Node> clones = sNode.node.getNodesSharingContent()
-            if( clones.size() == 0 ) return false
-            clones = clones.clone()
-            clones << sNode.node
-            clones.sort( firstClone )
-            if( sNode.node != clones[0] ) return true
-        }
-    }
-
-    // Keep only visibles nodes.
-    private void removeHiddenNodes( SNodes sNodes ){
-        Node viewRoot = c.viewRoot
-        sNodes.removeAll{
-            SNode sNode ->
-            ! sNode.node.isVisibleOnViewsWithRoot( c.viewRoot )
-        }
+        candidateIndices = sMap.index.buildCandidates(
+            candidatesType,
+            initialNodeIdx,
+            discardClones,
+            discardHiddenNodes,
+            viewRootModel,
+            fpFilter,
+            viewRoot
+        )
     }
 
     // Add a pattern to history. If already in, put it at most recent position.

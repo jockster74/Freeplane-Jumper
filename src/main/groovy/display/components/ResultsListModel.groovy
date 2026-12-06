@@ -43,7 +43,7 @@ class ResultsListModel extends AbstractListModel<SNode>{
         int prevSize = getSize()
         if( prevSize == 0 ) return
         nodes.clear()
-        fireIntervalRemoved( this, 0, prevSize )
+        fireIntervalRemoved( this, 0, prevSize - 1 )
     }
     
     /**

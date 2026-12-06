@@ -1,58 +1,51 @@
 package lilive.jumper.data
 
-import java.lang.IllegalArgumentException
 import org.freeplane.api.Node
+import org.freeplane.features.map.NodeModel
+import org.freeplane.plugin.script.ScriptContext
+import org.freeplane.plugin.script.proxy.AbstractProxy
+import lilive.jumper.index.MapIndex
+import lilive.jumper.index.MapIndexCache
 
-class SMap extends SNodes {
+/**
+ * Wrapper around the persistent, flat columnar MapIndex.
+ * Reuses cached index across Jumper invocations whenever the map is open in Freeplane.
+ */
+class SMap {
 
-    private SNode root
-    private int size = 0
-    
-    public SMap( Node root ){
-        super()
-        if( ! root ) throw new IllegalArgumentException( "root is not defined" )
-        this.root = addNode( root, null )
-    }
+    final MapIndex index
+    final ScriptContext scriptContext
 
-    public SNode getRoot(){
-        return root
-    }
-    
-    public SNodes getNodes(){
-        return clone()
-    }
-    
-    public SNodes getSiblingsNodes( SNode sNode ){
-        if( ! sNode ) return []
-        if( sNode.parent ) return sNode.parent.children
-        else return [ sNode ]
-    }
-    
-    public SNodes getDescendantsNodes( SNode sNode ){
-        if( ! sNode ) return []
-        SNodes sNodes = []
-        appendNodeAndDescendants( sNode, sNodes )
-        return sNodes
-    }
-    
-    public SNodes getSiblingsAndDescendantsNodes( SNode sNode ){
-        if( ! sNode ) return []
-        SNodes sNodes = []
-        getSiblingsNodes( sNode ).each{ appendNodeAndDescendants( it, sNodes ) }
-        return sNodes
+    public SMap( Node anyNode ){
+        if( ! anyNode ) throw new IllegalArgumentException( "node is not defined" )
+        if( anyNode instanceof AbstractProxy && ((AbstractProxy) anyNode).getDelegate() instanceof NodeModel ){
+            AbstractProxy proxy = (AbstractProxy) anyNode
+            this.scriptContext = proxy.getScriptContext()
+            NodeModel nm = (NodeModel) proxy.getDelegate()
+            if( nm?.getMap() != null ){
+                this.index = MapIndexCache.getOrBuild( nm.getMap() )
+            } else {
+                this.index = MapIndex.buildFromNodeModel( nm )
+            }
+        } else {
+            this.scriptContext = null
+            this.index = MapIndex.buildFromApiNode( anyNode )
+        }
     }
 
-    private SNode addNode( Node node, SNode parent = null ){
-        SNode sNode = new SNode( node, parent )
-        sNode.sMap = this
-        this << sNode
-        size ++
-        node.children.each{ addNode( it, sNode ) }
-        return sNode
+    public int size(){
+        return index.size
     }
 
-    private void appendNodeAndDescendants( SNode sNode, SNodes sNodes ){
-        sNodes << sNode
-        sNode.children.each{ appendNodeAndDescendants( it, sNodes ) }
+    public int indexOf( Node node ){
+        if( ! node ) return -1
+        if( node instanceof AbstractProxy && ((AbstractProxy) node).getDelegate() instanceof NodeModel ){
+            return index.indexOf( (NodeModel) ((AbstractProxy) node).getDelegate() )
+        }
+        return index.indexOf( node )
+    }
+
+    public SNode createSNode( int nodeIdx, MapIndex.QuerySpec querySpec = null ){
+        return new SNode( index, nodeIdx, querySpec, scriptContext )
     }
 }

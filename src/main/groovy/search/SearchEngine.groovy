@@ -1,197 +1,175 @@
 package lilive.jumper.search
 
-import lilive.jumper.Jumper
-import lilive.jumper.data.SNode
-import lilive.jumper.data.SNodes
-import lilive.jumper.data.SMap
-import javax.swing.SwingWorker
 import java.util.List
-import java.util.concurrent.Executors
 import java.util.concurrent.ExecutorService
+import java.util.concurrent.Executors
+import java.util.concurrent.ThreadFactory
+import java.util.concurrent.atomic.AtomicBoolean
+import java.util.concurrent.atomic.AtomicLong
+import javax.swing.SwingWorker
+import org.freeplane.core.ui.components.UITools
+import lilive.jumper.Jumper
+import lilive.jumper.data.SMap
+import lilive.jumper.data.SNode
+import lilive.jumper.index.MapIndex
 import lilive.jumper.utils.LogUtils
-import java.beans.PropertyChangeListener
-import java.beans.PropertyChangeEvent
 
+/**
+ * Asynchronous search engine backed by MapIndex.
+ *
+ * Fixes from original version:
+ * - Properly shuts down its daemon ExecutorService in turnOff() (eliminates thread leak).
+ * - Checks cancellation + search generation sequence before touching EDT results (no stale results/flicker).
+ * - Delivers all <=200 results in a single batch (eliminates O(R^2) Swing HTML JList relayout).
+ * - Zero per-node mutations during search (eliminates background-thread vs EDT data races).
+ */
 class SearchEngine {
 
     static final public int numResultsMax = 200
 
-    /** Initialize SNodes task. May be cancelled. */
-    class CacheWorker extends SwingWorker< Void, Void > {
-    
-        private SNodes sNodes1
-        private SNodes sNodes2
-        
-        /** Call init() for each SNode in sNodes1, then for sNodes2. */
-        public CacheWorker( SNodes sNodes1, SNodes sNodes2 = null ){
-            this.sNodes1 = sNodes1
-            this.sNodes2 = sNodes2
-        }
+    class SearchWorker extends SwingWorker< List<SNode>, Void > {
 
-        @Override
-        protected Void doInBackground(){
-            if( sNodes1 ){
-                for( sNode in sNodes1 ){
-                    sNode.init()
-                    if( isCancelled() ){
-                        return
-                    }
-                }
-            }
-            if( sNodes2 ){
-                for( sNode in sNodes2 ){
-                    sNode.init()
-                    if( isCancelled() ){
-                        return
-                    }
-                }
-            }
-        }
-    }
+        private final long seq
+        private final int[] candidates
+        private final SMap sMap
+        private final MapIndex.QuerySpec querySpec
+        private final SearchResultsCollector collector
+        private final AtomicBoolean cancelled = new AtomicBoolean( false )
+        private volatile boolean maxReached = false
 
-    /**
-     * Search over nodes and send the results gradually to a 
-     * SearchResultsCollector.
-     */
-    class SearchWorker extends SwingWorker< SNodes, SNode > {
-    
-        private SNodes candidates
-        private SMap sMap
-        private Filter filter
-        private SearchResultsCollector collector
-        private SearchEngine engine
-        private boolean maxReached
-        
-        public SearchWorker(
-            SNodes candidates,
+        SearchWorker(
+            long seq,
+            int[] candidates,
             SMap sMap,
-            Filter filter,
+            MapIndex.QuerySpec querySpec,
             SearchResultsCollector collector
         ){
+            this.seq = seq
             this.candidates = candidates
             this.sMap = sMap
-            this.filter = filter
+            this.querySpec = querySpec
             this.collector = collector
-            maxReached = false
+        }
+
+        void abort(){
+            cancelled.set( true )
+            cancel( false )
         }
 
         @Override
-        protected SNodes doInBackground(){
+        protected List<SNode> doInBackground(){
+            if( cancelled.get() || isCancelled() ) return Collections.emptyList()
+            try{
+                MapIndex.SearchResult res = sMap.index.search(
+                    candidates, querySpec, SearchEngine.numResultsMax, cancelled
+                )
+                if( cancelled.get() || isCancelled() ) return Collections.emptyList()
+                maxReached = res.maxReached
+                int[] matched = res.matchedIndices
+                ArrayList<SNode> out = new ArrayList<SNode>( matched.length )
+                for( int i = 0; i < matched.length; i++ ){
+                    out.add( sMap.createSNode( matched[ i ], querySpec ) )
+                }
+                return out
+            } catch( Exception e ){
+                LogUtils.warn( "Search error: ${e}" )
+                e.printStackTrace()
+                return Collections.emptyList()
+            }
+        }
 
-            // Reset the search results for all nodes in the map
-            sMap.each{ it.clearPreviousSearch() }
-            
-            SNodes results = new SNodes()
-            int num = 0
-            for( candidate in candidates ){
-                boolean match = false
-                try{
-                    match = filter.match( candidate )
-                } catch( Exception e ){
-                    LogUtils.warn( "Filter error !" )
+        @Override
+        protected void done(){
+            if( cancelled.get() || isCancelled() || seq != currentSeq.get() ) return
+            try{
+                List<SNode> matched = get()
+                boolean unfiltered = querySpec.isUnfiltered()
+                collector.onSearchStarted( unfiltered )
+                if( ! matched.isEmpty() ){
+                    collector.addResults( matched, unfiltered, true )
+                }
+                collector.onSearchCompleted( unfiltered, maxReached )
+            } catch( Exception e ){
+                if( ! cancelled.get() && ! isCancelled() ){
+                    LogUtils.warn( "Search completion error: ${e}" )
                     e.printStackTrace()
-                    UITools.informationMessage( "Sorry ! Jumper internal error.")
-                    return results
-                }
-                if( match ){
-                    results << candidate
-                    publish( candidate )
-                    num ++
-                    if( num == SearchEngine.numResultsMax ){
-                        maxReached = true
-                        return results
-                    }
-                }
-                if( isCancelled() ){
-                    return new SNodes()
+                    UITools.informationMessage( "Sorry ! Jumper internal error." )
                 }
             }
-            return results
-        }
-
-        @Override
-        protected void process( List<SNode> nodes ) {
-            collector.addResults( nodes, ! filter, false )
-        }
-        
-        @Override
-        protected void done() {
-            collector.onSearchCompleted( ! filter, maxReached )
         }
     }
 
-    private boolean isStarted
+    private boolean isStarted = false
     private Jumper jumper
-    private ArrayList<SwingWorker> workers
+    private SearchWorker currentWorker
+    private final AtomicLong currentSeq = new AtomicLong( 0L )
     private ExecutorService executor
 
     public SearchEngine(){
-        isStarted = false
-        executor = Executors.newSingleThreadExecutor()
-        workers = new ArrayList<SwingWorker>()
+        executor = Executors.newSingleThreadExecutor( new ThreadFactory(){
+            @Override
+            public Thread newThread( Runnable r ){
+                Thread t = new Thread( r, "Jumper-SearchWorker" )
+                t.setDaemon( true )
+                return t
+            }
+        })
     }
-    
+
     public void turnOn( Jumper jumper ){
         if( isStarted ) return
         if( ! jumper.sMap ) throw new Exception( "Initialize Jumper SMap before turn on the engine." )
         isStarted = true
         this.jumper = jumper
-        submitCacheWorker()
     }
 
     public void turnOff(){
         if( ! isStarted ) return
         isStarted = false
         stopWork()
+        if( executor != null ){
+            executor.shutdownNow()
+            executor = null
+        }
     }
 
     public void startSearch(){
-
         if( ! isStarted ) throw new Exception( "Start Jumper search engine before calling startSearch()." )
-        if( ! jumper.candidates ) throw new Exception( "Initialize Jumper candidates before calling startSearch()." )
+        if( jumper.candidateIndices == null ) throw new Exception( "Initialize Jumper candidates before calling startSearch()." )
 
-        // Stop any started or pending worket
         stopWork()
-        
-        // Create the filter
-        Filter filter = new Filter( jumper.searchPattern, jumper.searchOptions )
 
-        // Create the search worker
-        SearchWorker worker = new SearchWorker( jumper.candidates.clone(), jumper.sMap, filter, jumper )
+        SearchOptions opts = jumper.searchOptions
+        MapIndex.QuerySpec querySpec = MapIndex.compileQuery(
+            jumper.searchPattern,
+            opts.useRegex,
+            opts.caseSensitive,
+            opts.fromStart,
+            opts.splitPattern,
+            opts.transversal,
+            opts.useDetails,
+            opts.useNote,
+            opts.useAttributesName,
+            opts.useAttributesValue
+        )
 
-        // Watch to the worker start, to call the
-        // SearchResultsCollector.onSearchStarted method.
-        worker.addPropertyChangeListener( new PropertyChangeListener() {
-            @Override
-            public void propertyChange( PropertyChangeEvent evt ) {
-                String propertyName = evt.getPropertyName();
-                if( propertyName.equals( "state" )) {
-                    SwingWorker.StateValue state = (SwingWorker.StateValue) evt.getNewValue();
-                    if( state == SwingWorker.StateValue.STARTED ) {
-                        jumper.onSearchStarted( ! filter.asBoolean() )
-                    }
-                }
-            }
-        });
-        
-        // Run the search
-        submit( worker )
-        // Schedule a subsequent cache operation (in case the search is interrupted
-        // when the user erase the search pattern text field).
-        submitCacheWorker()
-    }
-
-    private void submit( SwingWorker worker ){
-        workers << worker
+        long seq = currentSeq.incrementAndGet()
+        SearchWorker worker = new SearchWorker(
+            seq,
+            jumper.candidateIndices,
+            jumper.sMap,
+            querySpec,
+            jumper
+        )
+        currentWorker = worker
         executor.submit( worker )
     }
 
-    private void submitCacheWorker(){
-        submit( new CacheWorker( jumper.candidates.clone(), jumper.sMap.nodes ) )
-    }
-    
     private void stopWork(){
-        workers.each{ it.cancel( false ) }
-        workers.clear()
+        currentSeq.incrementAndGet()
+        if( currentWorker != null ){
+            currentWorker.abort()
+            currentWorker = null
+        }
     }
 }

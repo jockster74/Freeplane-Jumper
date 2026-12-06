@@ -39,6 +39,7 @@ import javax.swing.JSeparator
 import javax.swing.JSlider
 import javax.swing.JTextField
 import javax.swing.KeyStroke
+import javax.swing.Timer
 import javax.swing.UIManager
 import javax.swing.border.CompoundBorder
 import javax.swing.border.EmptyBorder
@@ -67,6 +68,8 @@ class Gui {
 
     // Search pattern
     private JTextField patternTF
+    private Timer searchDebounceTimer
+    private static final int SEARCH_DEBOUNCE_MS = 50
 
     // Search results 
     private JScrollPane scrollPane
@@ -363,7 +366,12 @@ class Gui {
         win.visible = true
     }
 
+    public void stopDebounceTimer(){
+        searchDebounceTimer?.stop()
+    }
+
     public void dispose(){
+        stopDebounceTimer()
         win.dispose()
         helpWin.dispose()
         drsGui.win.dispose()
@@ -515,9 +523,9 @@ class Gui {
         resultsJList.setSelectedIndex( idx )
         resultsJList.ensureIndexIsVisible( idx )
         hasUserSelectResult = true
-        if( drs.followSelected && patternTF.text ){
+        if( drs.followSelected && patternTF.text && resultsJList.selectedValue != null ){
             Node node = resultsJList.selectedValue.node
-            Jumper.get().selectMapNode( node )
+            if( node ) Jumper.get().selectMapNode( node )
         }
     }
 
@@ -549,9 +557,9 @@ class Gui {
     private void setFollowSelected( boolean value ){
         drs.followSelected = value
         updateOptions()
-        if( value && patternTF.text ){
+        if( value && patternTF.text && resultsJList.selectedValue != null ){
             Node node = resultsJList.selectedValue.node
-            Jumper.get().selectMapNode( node )
+            if( node ) Jumper.get().selectMapNode( node )
         }
     }
 
@@ -1122,18 +1130,23 @@ class Gui {
     }
 
     private void addEditPatternListeners( JTextField tf ){
-        
-        // Trigger the node list filtering each time the text field content change
+        searchDebounceTimer = new Timer( SEARCH_DEBOUNCE_MS, { ActionEvent e ->
+            Jumper J = Jumper.get()
+            if( J ) J.searchPattern = tf.text
+        } as java.awt.event.ActionListener )
+        searchDebounceTimer.setRepeats( false )
+
+        // Debounce node list filtering when the text field content changes rapidly
         tf.getDocument().addDocumentListener(
             new DocumentListener() {
                 @Override public void changedUpdate(DocumentEvent e) {
-                    Jumper.get().searchPattern = tf.text
+                    searchDebounceTimer.restart()
                 }
                 @Override public void removeUpdate(DocumentEvent e) {
-                    Jumper.get().searchPattern = tf.text
+                    searchDebounceTimer.restart()
                 }
                 @Override public void insertUpdate(DocumentEvent e) {
-                    Jumper.get().searchPattern = tf.text
+                    searchDebounceTimer.restart()
                 }
             }
         )

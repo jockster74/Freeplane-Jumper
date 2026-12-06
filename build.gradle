@@ -1,9 +1,14 @@
 apply plugin: 'groovy'
 
-targetCompatibility='1.8'
+sourceCompatibility = '11'
+targetCompatibility = '11'
 
 libsDirName = "${rootDir}/lib"
 clean.doFirst { delete "${rootDir}/lib" }
+
+jar {
+    archiveBaseName = 'jumper'
+}
 
 repositories {
 	mavenCentral()
