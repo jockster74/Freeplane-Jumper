@@ -4,7 +4,7 @@ A high-performance fork of [lilive/Freeplane-Jumper](https://github.com/lilive/F
 
 > **Upstream attribution:** All original features, UI design, and concept are by **lilive** ([lilive/Freeplane-Jumper](https://github.com/lilive/Freeplane-Jumper)). This fork keeps 100% feature and settings compatibility (`lilive_jumper.json`) while replacing the indexing and search engine to solve severe scalability bottlenecks on large mind maps.
 
-**Note**: The code analysis and all updates were made by Gemini 4 Neon; this project was
+> **Note**: The code analysis and all updates were made by Gemini 4 Neon; this project was
 completed purely by prompting Gemini 4 Neon.
 ---
 
